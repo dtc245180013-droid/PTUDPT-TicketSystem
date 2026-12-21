@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
 using TicketSystem.Api.Services;
 using TicketSystem.Data;
@@ -16,11 +17,37 @@ builder.Services.Configure<RabbitMqOptions>(
 builder.Services.AddDbContext<TicketDbContext>(options =>
     options.UseNpgsql(connectionString));
 
-builder.Services.AddSingleton<IBookingPublisher, LoggingBookingPublisher>();
+builder.Services.AddSingleton<IBookingPublisher, RabbitMqBookingPublisher>();
+
+builder.Services.AddHealthChecks()
+    .AddCheck<PostgresHealthCheck>("postgres", tags: ["ready"])
+    .AddCheck<RabbitMqHealthCheck>("rabbitmq", tags: ["ready"]);
 
 var app = builder.Build();
 
+app.Use(async (context, next) =>
+{
+    const string correlationHeader = "X-Correlation-ID";
+    if (context.Request.Headers.TryGetValue(correlationHeader, out var incomingId) &&
+        !string.IsNullOrWhiteSpace(incomingId))
+    {
+        context.TraceIdentifier = incomingId.ToString().Trim();
+    }
+
+    context.Response.Headers[correlationHeader] = context.TraceIdentifier;
+
+    var logger = context.RequestServices.GetRequiredService<ILogger<Program>>();
+    using (logger.BeginScope(new Dictionary<string, object> { ["CorrelationId"] = context.TraceIdentifier }))
+    {
+        await next();
+    }
+});
+
 await DbInitializer.InitializeAsync(app.Services, seedData: true);
+
+app.MapHealthChecks("/health");
+app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = _ => false });
+app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") });
 
 app.MapGet("/events", async (TicketDbContext db, ILogger<Program> logger, CancellationToken ct) =>
 {
